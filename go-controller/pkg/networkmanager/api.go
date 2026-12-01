@@ -55,6 +55,7 @@ type watchFactory interface {
 	NodeCoreInformer() coreinformers.NodeInformer
 	PodCoreInformer() coreinformers.PodInformer
 	EgressIPInformer() egressipinformer.EgressIPInformer
+	ServiceCoreInformer() coreinformers.ServiceInformer
 }
 
 // Interface is the main package entrypoint and provides network related
@@ -126,7 +127,9 @@ type Interface interface {
 	GetNetworkByID(id int) util.NetInfo
 
 	// NodeHasNetwork returns true if the given node has at least one pod/egress IP using any NAD
-	// for the specified network with Dynamic UDN.
+	// for the specified network with Dynamic UDN, or if the node is labelled with
+	// types.SkipUDNDynamicAllocationNodeLabel and the network is the primary network of a
+	// namespace with a LoadBalancer Service.
 	// If Dynamic UDN is disabled, it always returns true.
 	NodeHasNetwork(node, networkName string) bool
 }

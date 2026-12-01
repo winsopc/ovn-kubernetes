@@ -305,6 +305,10 @@ const (
 	EVPNVTEPExternalID = "evpn-vtep"
 	// RequiredUDNNamespaceLabel is the required namespace label for enabling primary UDNs
 	RequiredUDNNamespaceLabel = "k8s.ovn.org/primary-user-defined-network"
+	// SkipUDNDynamicAllocationNodeLabel set to "true" on a node keeps the primary
+	// UDN of every namespace that has a LoadBalancer Service active on that node
+	// when dynamic UDN allocation is enabled
+	SkipUDNDynamicAllocationNodeLabel = "k8s.ovn.org/skip-udn-dynamic-allocation"
 	// NodeSubnetsAnnotation contains the pod subnets allocated to each node+network
 	NodeSubnetsAnnotation = OvnK8sPrefix + "/node-subnets"
 	// UDNLayer2NodeGRLRPTunnelIDAnnotation is the constant string representing the tunnel id allocated for the

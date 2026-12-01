@@ -77,6 +77,7 @@ type NodeWatchFactory interface {
 	UplinkInformer() uplinkinformer.UplinkInformer
 	UplinkStateInformer() uplinkinformer.UplinkStateInformer
 	RouteAdvertisementsInformer() routeadvertisementsinformer.RouteAdvertisementsInformer
+	ServiceCoreInformer() coreinformers.ServiceInformer
 	FRRConfigurationsInformer() frrinformer.FRRConfigurationInformer
 	VTEPInformer() vtepinformer.VTEPInformer
 

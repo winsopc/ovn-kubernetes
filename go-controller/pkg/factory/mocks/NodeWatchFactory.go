@@ -801,6 +801,26 @@ func (_m *NodeWatchFactory) RouteAdvertisementsInformer() routeadvertisementsv1.
 	return r0
 }
 
+// ServiceCoreInformer provides a mock function with no fields
+func (_m *NodeWatchFactory) ServiceCoreInformer() informerscorev1.ServiceInformer {
+	ret := _m.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for ServiceCoreInformer")
+	}
+
+	var r0 informerscorev1.ServiceInformer
+	if rf, ok := ret.Get(0).(func() informerscorev1.ServiceInformer); ok {
+		r0 = rf()
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(informerscorev1.ServiceInformer)
+		}
+	}
+
+	return r0
+}
+
 // Shutdown provides a mock function with no fields
 func (_m *NodeWatchFactory) Shutdown() {
 	_m.Called()

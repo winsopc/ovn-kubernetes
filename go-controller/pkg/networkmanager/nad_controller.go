@@ -112,10 +112,12 @@ type nadController struct {
 	// UDN allocation is enabled.
 	filterNADsOnNode string
 
-	podTracker      *PodTrackerController
-	egressIPTracker *EgressIPTrackerController
-	podReconcilerID uint64
-	eipReconcilerID uint64
+	podTracker                 *PodTrackerController
+	egressIPTracker            *EgressIPTrackerController
+	loadBalancerServiceTracker *LoadBalancerServiceTrackerController
+	podReconcilerID            uint64
+	eipReconcilerID            uint64
+	lbServiceReconcilerID      uint64
 }
 
 type reconcilerRegistration struct {
@@ -171,6 +173,8 @@ func newController(
 			eipID := c.RegisterNADReconciler(c.egressIPTracker.NADReconciler())
 			c.eipReconcilerID = eipID
 		}
+		c.loadBalancerServiceTracker = NewLoadBalancerServiceTrackerController(fmt.Sprintf("%s load-balancer-service-tracker", c.name), wf, c.OnNetworkRefChange, c.GetPrimaryNADForNamespace)
+		c.lbServiceReconcilerID = c.RegisterNADReconciler(c.loadBalancerServiceTracker.NADReconciler())
 		c.filterNADsOnNode = filterNADsOnNode
 		if util.IsNetworkConnectEnabled() {
 			cncInformer := wf.ClusterNetworkConnectInformer()
@@ -250,6 +254,9 @@ func (c *nadController) nodeHasDirectNAD(node, nad string) bool {
 		return true
 	}
 	if c.egressIPTracker != nil && c.egressIPTracker.NodeHasNAD(node, nad) {
+		return true
+	}
+	if c.loadBalancerServiceTracker != nil && c.loadBalancerServiceTracker.NodeHasNAD(node, nad) {
 		return true
 	}
 	return false
@@ -527,9 +534,9 @@ func (c *nadController) Start() error {
 		}
 	}
 
-	// Pod and Egress IP Trackers start and process existing pods/egress IPs.
-	// The trackers warm up their cache and trigger OnNetworkRefChange to queue keys
-	// to NAD Controller.
+	// Pod, Egress IP and LoadBalancer Service Trackers start and process existing
+	// pods/egress IPs/services. The trackers warm up their cache and trigger
+	// OnNetworkRefChange to queue keys to NAD Controller.
 	if c.podTracker != nil {
 		if err := c.podTracker.Start(); err != nil {
 			return fmt.Errorf("failed to start pod tracker: %w", err)
@@ -539,6 +546,12 @@ func (c *nadController) Start() error {
 	if c.egressIPTracker != nil {
 		if err := c.egressIPTracker.Start(); err != nil {
 			return fmt.Errorf("failed to start egress ip tracker: %w", err)
+		}
+	}
+
+	if c.loadBalancerServiceTracker != nil {
+		if err := c.loadBalancerServiceTracker.Start(); err != nil {
+			return fmt.Errorf("failed to start load balancer service tracker: %w", err)
 		}
 	}
 
@@ -574,6 +587,12 @@ func (c *nadController) Stop() {
 	}
 	if c.egressIPTracker != nil {
 		c.egressIPTracker.Stop()
+	}
+	if c.lbServiceReconcilerID != 0 {
+		c.DeRegisterNADReconciler(c.lbServiceReconcilerID)
+	}
+	if c.loadBalancerServiceTracker != nil {
+		c.loadBalancerServiceTracker.Stop()
 	}
 }
 

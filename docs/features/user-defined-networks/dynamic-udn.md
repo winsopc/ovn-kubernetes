@@ -13,8 +13,11 @@ the following is true:
 
 * A scheduled pod on the node attaches to a CUDN or UDN.
 * The node is assigned as an EgressIP node for that UDN.
+* The node is labelled `k8s.ovn.org/skip-udn-dynamic-allocation=true`, and the
+  UDN is the primary network of a namespace that has a Service of type
+  LoadBalancer. See [Nodes that receive LoadBalancer traffic](#nodes-that-receive-loadbalancer-traffic).
 * A UDN is connected via the [Cluster Network Connect (CNC)](cluster-network-connect.md)
-  feature to another UDN that meets either of the previously stated criteria.
+  feature to another UDN that meets any of the previously stated criteria.
 
 When a node is inactive for a UDN, OVN-Kubernetes does not run the per-network
 controllers or create the per-node OVN and host networking state for that UDN
@@ -52,8 +55,8 @@ feature because the UDN controllers create NetworkAttachmentDefinitions
 under the hood.
 
 When a node becomes inactive for a UDN, OVN-Kubernetes does not remove the
-network from that node immediately. A node is inactive for a UDN when it has no
-primary or secondary pod attachments and no EgressIP assignment for that UDN.
+network from that node immediately. A node is inactive for a UDN when none of
+the conditions listed in the [Introduction](#introduction) holds for that UDN.
 OVN-Kubernetes waits for `--udn-deletion-grace-period` before tearing down the
 inactive network state. The default grace period is `120s` and is applied from
 the moment the node becomes inactive for that UDN. Increasing the value reduces
@@ -83,6 +86,35 @@ The cluster manager also exposes the
 This metric tracks the number of nodes where each UDN or CUDN is currently
 rendered.
 
+## Nodes that receive LoadBalancer traffic
+
+Some nodes receive traffic for LoadBalancer Services without running any of
+their pods. For example, MetalLB speakers announce LoadBalancer IPs from the
+nodes where they run. Such a node forwards the traffic into the Service's UDN
+only while the UDN is rendered there.
+
+Label such nodes with `k8s.ovn.org/skip-udn-dynamic-allocation=true`:
+
+```shell
+kubectl label node <node-name> k8s.ovn.org/skip-udn-dynamic-allocation=true
+```
+
+On a labelled node, the primary UDN of every namespace that has a Service of
+type LoadBalancer is active, whether or not a pod of that UDN runs on the node:
+
+* Only the value `true` counts. The label has no effect without
+  `--enable-dynamic-udn-allocation`, because every node then renders every UDN.
+* Only these UDNs become active, not every UDN, because each active UDN takes
+  per-node allocations on the labelled node, such as a Layer3 host subnet. Size
+  the subnets of these UDNs for the labelled nodes as well as for the nodes
+  that run their pods.
+* Removing the label, deleting the namespace's last LoadBalancer Service or
+  changing its type makes the node inactive for the UDN unless another
+  condition keeps it active. OVN-Kubernetes then removes the UDN from the node
+  as it does when the UDN's last pod leaves, after `--udn-deletion-grace-period`.
+* Pod and EgressIP activation do not change, and CNC treats a UDN that the
+  label activates like one that a pod activates.
+
 ## Limitations
 
 Dynamic UDN is a scale optimization, not a security boundary. It should not be
@@ -111,7 +143,9 @@ For NodePort, ExternalIP, or LoadBalancer providers that do not use those health
 checks, make sure external traffic lands on nodes where the UDN is rendered. If
 a provider such as MetalLB advertises service IPs for UDN workloads, configure
 it so the advertisement happens from nodes where the UDN is rendered. One way
-to do that is to schedule the speaker on the designated UDN nodes.
+to do that is to schedule the speaker on the designated UDN nodes. For
+LoadBalancer Services, another is to label the speaker nodes as described in
+[Nodes that receive LoadBalancer traffic](#nodes-that-receive-loadbalancer-traffic).
 
 ## References
 
