@@ -14,6 +14,8 @@ import (
 	nadclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	ovntypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/feature"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
@@ -158,6 +160,211 @@ ips=$(ip -o addr show dev $iface | grep global | awk '{print $4}' | cut -d/ -f1 
 			service, err = cs.CoreV1().Services(lateNamespace).Get(ctx, service.Name, metav1.GetOptions{})
 			Expect(err).NotTo(HaveOccurred())
 			checkConnectionToNodePort(f, clientPod, service, node, "local node", serverPod.Name)
+		})
+
+		// With dynamic UDN allocation, a primary network is active only on the
+		// nodes that run its pods, while MetalLB announces a LoadBalancer IP from
+		// every node. A node labelled k8s.ovn.org/skip-udn-dynamic-allocation=true
+		// keeps the network of every namespace with a LoadBalancer service active,
+		// until the label or the last LoadBalancer service is removed.
+		// Labelling every node is safe in parallel runs: the label only activates
+		// networks that have a LoadBalancer service, and no spec expects one of
+		// those to be inactive on a node. The spec skips when a node already has
+		// the label, so it never changes a label it did not set.
+		It("keeps a LoadBalancer service reachable through nodes labelled to skip dynamic allocation", func(ctx SpecContext) {
+			if !isDynamicUDNEnabled() {
+				Skip("test requires DYNAMIC_UDN_ALLOCATION=true")
+			}
+			namespace := f.Namespace.Name
+
+			nodes, err := e2enode.GetBoundedReadySchedulableNodes(ctx, cs, 3)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(len(nodes.Items)).To(BeNumerically(">", 2))
+			serverNode := nodes.Items[0]
+			// MetalLB announces the service from every node, so the spec labels
+			// every node that has a default network subnet; nodes that
+			// OVN-Kubernetes does not manage, such as no-host-subnet nodes, have none.
+			allNodes, err := cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			var ovnNodes []v1.Node
+			for i := range allNodes.Items {
+				node := &allNodes.Items[i]
+				if !util.HasNodeHostSubnetAnnotation(node, ovntypes.DefaultNetworkName) {
+					continue
+				}
+				if _, ok := node.Labels[ovntypes.SkipUDNDynamicAllocationNodeLabel]; ok {
+					Skip(fmt.Sprintf("node %s already has the label %s", node.Name, ovntypes.SkipUDNDynamicAllocationNodeLabel))
+				}
+				ovnNodes = append(ovnNodes, *node)
+			}
+
+			By("Creating a primary Layer3 CUDN for the namespace")
+			cudnName := randomNetworkMetaName()
+			netName := ovntypes.CUDNPrefix + cudnName
+			cleanupManifest, err := createManifest("", newPrimaryClusterUDNManifest(cs, cudnName, namespace))
+			DeferCleanup(cleanupManifest)
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				Expect(cs.CoreV1().Pods(namespace).DeleteCollection(context.Background(), metav1.DeleteOptions{}, metav1.ListOptions{})).To(Succeed())
+				_, err := e2ekubectl.RunKubectl("", "delete", "clusteruserdefinednetwork", cudnName, "--wait", "--timeout=120s")
+				Expect(err).NotTo(HaveOccurred())
+			})
+			Eventually(clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, cudnName), 30*time.Second, time.Second).Should(Succeed())
+
+			By("Creating a second primary Layer3 CUDN, without a LoadBalancer service, for another namespace")
+			otherNamespace := namespace + "-other"
+			_, err = cs.CoreV1().Namespaces().Create(ctx, &v1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   otherNamespace,
+					Labels: map[string]string{RequiredUDNNamespaceLabel: ""},
+				},
+			}, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				Expect(cs.CoreV1().Namespaces().Delete(context.Background(), otherNamespace, metav1.DeleteOptions{})).To(Succeed())
+			})
+			otherCUDNName := randomNetworkMetaName()
+			otherNetName := ovntypes.CUDNPrefix + otherCUDNName
+			cleanupOtherManifest, err := createManifest("", newPrimaryClusterUDNManifest(cs, otherCUDNName, otherNamespace))
+			DeferCleanup(cleanupOtherManifest)
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				_, err := e2ekubectl.RunKubectl("", "delete", "clusteruserdefinednetwork", otherCUDNName, "--wait", "--timeout=120s")
+				Expect(err).NotTo(HaveOccurred())
+			})
+			Eventually(clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, otherCUDNName), 30*time.Second, time.Second).Should(Succeed())
+
+			By(fmt.Sprintf("Creating a LoadBalancer service and its backend pod on node %s", serverNode.Name))
+			jig := e2eservice.NewTestJig(cs, namespace, "udn-lb-service")
+			service, err := jig.CreateUDPService(ctx, func(s *v1.Service) {
+				policy := v1.IPFamilyPolicyPreferDualStack
+				s.Spec.IPFamilyPolicy = &policy
+				s.Spec.Ports = []v1.ServicePort{{
+					Name:       "udp",
+					Protocol:   v1.ProtocolUDP,
+					Port:       servicePort,
+					TargetPort: intstr.FromInt(serviceTargetPort),
+				}}
+				s.Spec.Type = v1.ServiceTypeLoadBalancer
+			})
+			Expect(err).NotTo(HaveOccurred())
+			service, err = jig.WaitForLoadBalancer(ctx, 180*time.Second)
+			Expect(err).NotTo(HaveOccurred())
+
+			serverPod := e2epod.NewAgnhostPod(
+				namespace, "backend-pod", nil, nil,
+				[]v1.ContainerPort{{ContainerPort: serviceTargetPort, Protocol: v1.ProtocolUDP}},
+				"-c", fmt.Sprintf(`
+set -xe
+iface=ovn-udn1
+ips=$(ip -o addr show dev $iface | grep global | awk '{print $4}' | cut -d/ -f1 | paste -sd, -)
+./agnhost netexec --udp-port=%d --udp-listen-addresses=$ips
+`, serviceTargetPort))
+			serverPod.Spec.Containers[0].Command = []string{"/bin/bash"}
+			serverPod.Labels = jig.Labels
+			serverPod.Spec.NodeName = serverNode.Name
+			serverPod = e2epod.NewPodClient(f).CreateSync(ctx, serverPod)
+
+			// hasSubnet reports whether the node has a subnet for the network. Only
+			// a missing annotation or network entry counts as no subnet; a failed
+			// node read or an annotation that does not parse is returned as an
+			// error, which Eventually retries instead of taking it as a released
+			// subnet.
+			hasSubnet := func(nodeName, network string) func() (bool, error) {
+				return func() (bool, error) {
+					node, err := cs.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+					if err != nil {
+						return false, err
+					}
+					_, err = util.ParseNodeHostSubnetAnnotation(node, network)
+					if util.IsAnnotationNotSetError(err) {
+						return false, nil
+					}
+					return err == nil, err
+				}
+			}
+			// expectNoSubnet checks for a while that no node other than except has
+			// a subnet for the network. A failed node read fails the check.
+			expectNoSubnet := func(network, except string) {
+				GinkgoHelper()
+				Consistently(func(g Gomega) {
+					for _, node := range ovnNodes {
+						if node.Name == except {
+							continue
+						}
+						g.Expect(hasSubnet(node.Name, network)()).To(BeFalse(),
+							"node %s must not have a subnet for network %s", node.Name, network)
+					}
+				}, 10*time.Second, 2*time.Second).Should(Succeed())
+			}
+
+			By("Checking that the network is active only on the node of the backend pod")
+			Eventually(hasSubnet(serverNode.Name, netName), 30*time.Second, time.Second).Should(BeTrue())
+			expectNoSubnet(netName, serverNode.Name)
+
+			By("Labelling every node, as MetalLB announces the service from each of them")
+			DeferCleanup(func() {
+				for _, node := range ovnNodes {
+					e2enode.RemoveLabelOffNode(cs, node.Name, ovntypes.SkipUDNDynamicAllocationNodeLabel)
+				}
+			})
+			for _, node := range ovnNodes {
+				e2enode.AddOrUpdateLabelOnNode(cs, node.Name, ovntypes.SkipUDNDynamicAllocationNodeLabel, "true")
+			}
+			for _, node := range ovnNodes {
+				Eventually(hasSubnet(node.Name, netName), 30*time.Second, time.Second).Should(BeTrue(),
+					"node %s must have a subnet allocated for network %s", node.Name, netName)
+			}
+
+			By("Checking that the label does not activate a network without a LoadBalancer service")
+			expectNoSubnet(otherNetName, "")
+
+			By("Connecting to the service from outside the cluster through its LoadBalancer IP and every node port")
+			externalContainer := infraapi.ExternalContainer{Name: "frr"}
+			checkConnectionToLoadBalancersFromExternalContainer(f, externalContainer, service, serverPod.Name)
+			for i := range ovnNodes {
+				checkConnectionToNodePortFromExternalContainer(externalContainer, service, &ovnNodes[i], "labelled node", serverPod.Name)
+			}
+
+			By("Creating a LoadBalancer service in the other namespace, which activates its network on the labelled nodes")
+			otherService, err := e2eservice.NewTestJig(cs, otherNamespace, "udn-lb-service").CreateUDPService(ctx, func(s *v1.Service) {
+				s.Spec.Ports = []v1.ServicePort{{
+					Name:       "udp",
+					Protocol:   v1.ProtocolUDP,
+					Port:       servicePort,
+					TargetPort: intstr.FromInt(serviceTargetPort),
+				}}
+				s.Spec.Type = v1.ServiceTypeLoadBalancer
+			})
+			Expect(err).NotTo(HaveOccurred())
+			for _, node := range ovnNodes {
+				Eventually(hasSubnet(node.Name, otherNetName), 30*time.Second, time.Second).Should(BeTrue(),
+					"node %s must have a subnet allocated for network %s", node.Name, otherNetName)
+			}
+
+			// One removal grace period covers both ways a labelled node gives up a
+			// network: unlabelledNode loses the label while the first network keeps
+			// its service, and keptNode keeps the label while the other network
+			// loses its service.
+			var labelOnlyNodes []string
+			for _, node := range ovnNodes {
+				if node.Name != serverNode.Name {
+					labelOnlyNodes = append(labelOnlyNodes, node.Name)
+				}
+			}
+			Expect(len(labelOnlyNodes)).To(BeNumerically(">", 1))
+			unlabelledNode, keptNode := labelOnlyNodes[0], labelOnlyNodes[1]
+			By(fmt.Sprintf("Removing the label from node %s and deleting the LoadBalancer service of the other namespace", unlabelledNode))
+			e2enode.RemoveLabelOffNode(cs, unlabelledNode, ovntypes.SkipUDNDynamicAllocationNodeLabel)
+			Expect(cs.CoreV1().Services(otherNamespace).Delete(ctx, otherService.Name, metav1.DeleteOptions{})).To(Succeed())
+			// the removal grace period is 120s by default
+			Eventually(hasSubnet(unlabelledNode, netName), 4*time.Minute, 5*time.Second).Should(BeFalse(),
+				"node %s must release network %s after losing the label", unlabelledNode, netName)
+			Eventually(hasSubnet(keptNode, otherNetName), time.Minute, 5*time.Second).Should(BeFalse(),
+				"node %s must release network %s after its LoadBalancer service is deleted", keptNode, otherNetName)
+			Expect(hasSubnet(keptNode, netName)()).To(BeTrue(),
+				"node %s keeps the label, so it must keep network %s", keptNode, netName)
+			Expect(hasSubnet(serverNode.Name, netName)()).To(BeTrue())
 		})
 
 		DescribeTable(
