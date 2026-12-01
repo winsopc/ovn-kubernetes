@@ -68,11 +68,19 @@ below are true:
 
 1. There is a pod scheduled in the respective network.
 2. The node is scheduled as an Egress IP Node for a network.
-3. If Cluster Network Connect (CNC) CR exists which selects a network that meets 1 or 2, then all other networks and NADs
-selected by the CNC will also be included.
+3. The node is labelled `k8s.ovn.org/skip-udn-dynamic-allocation=true`, and the network is the primary network of a
+namespace that has a Service of type LoadBalancer.
+4. If Cluster Network Connect (CNC) CR exists which selects a network that meets 1, 2 or 3, then all other networks and
+NADs selected by the CNC will also be included.
 
 If a node meets the conditions above, the node is considered *active*. A node where a network is not rendered and
 does not meet the above criteria is considered *inactive*.
+
+Condition 3 serves nodes that receive LoadBalancer Service traffic without running the Service's pods, such as MetalLB
+speakers. The label activates only the networks that have a LoadBalancer Service, not every network, because each
+rendered Layer3 network takes a node subnet on the labelled node. Removing the label, or the namespace's last
+LoadBalancer Service, ends this reason for the network to be active on the node. The network becomes inactive there
+only when no other condition holds, after the grace period described below.
 
 When the last pod on the network is deleted from a node, OVNK will not immediately tear down the UDN.
 Instead, OVNK will rely on a dead timer to expire to conclude that this UDN is no longer in use and
@@ -80,7 +88,8 @@ may be removed. This timer will also be configurable in OVN-Kubernetes as "--udn
 
 ### API Details
 
-There will be no API changes. There will be new status conditions introduced in the section below.
+There will be no API changes, apart from the node label in condition 3. There will be new status conditions introduced
+in the section below.
 
 ### Implementation Details
 
@@ -138,7 +147,9 @@ propagated to NCC, and NCC will then allocate and annotate the node.
 In order to know whether the Managers should filter out a UDN, a pod controller and egress IP controller will be used
 in the Managers to track this information in memory. The pod controller will be a new level driven controller for
 each manager. For Egress IP, another new controller will be introduced that watches EgressIPs, Namespaces, and NADs in
-order to track which NAD maps to a node serving Egress IP.
+order to track which NAD maps to a node serving Egress IP. For condition 3, a LoadBalancer Service tracker controller
+watches Services, Nodes and NADs. For each namespace with a Service of type LoadBalancer, it marks the namespace's
+primary NAD as present on every labelled node.
 
 When Managers are created, they will start these Pod/EgressIP Tracker Controllers, and set a filterFunc on NAD Controller.
 The filterFunc will query the aforementioned controllers to determine if the NAD being synced matches the local node. If
@@ -153,8 +164,9 @@ a UDN controller if it is no longer active, or alternatively, force the NAD Cont
 a new remote node has activated.
 
 NAD Controller/Network Manager will also maintain a lightweight CNC relationship cache (derived from CNC objects with
-PodNetwork connectivity). Node activity inputs remain Pod and EgressIP trackers; effective activity is computed by taking
-that direct activity and expanding it across CNC-connected PodNetwork relationships for reconciliation decisions.
+PodNetwork connectivity). Node activity inputs remain the Pod, EgressIP and LoadBalancer Service trackers; effective
+activity is computed by taking that direct activity and expanding it across CNC-connected PodNetwork relationships for
+reconciliation decisions.
 
 #### Other Controller Changes
 
@@ -183,11 +195,14 @@ status:
       lastTransitionTime: 2025-09-22T20:10:00Z
 ```
 
-If the status is "False", then no nodes are currently allocated for the network - no pods or egress IPs assigned.
+If the status is "False", then no nodes are currently allocated for the network - no pods or egress IPs assigned, and
+no LoadBalancer Service that activates it on a labelled node.
 
-Cluster Manager will leverage instances of EgressIP and Pod Trackers in order to use that data for updating this status.
-The nodes serving a network are defined as a node with at least one OVN networked pod or having an Egress IP assigned to
-it on a NAD that maps to a UDN or CUDN.
+Cluster Manager will leverage instances of the EgressIP, Pod and LoadBalancer Service Trackers in order to use that data
+for updating this status. The nodes serving a network are defined as a node with at least one OVN networked pod or having
+an Egress IP assigned to it on a NAD that maps to a UDN or CUDN, or a node labelled
+`k8s.ovn.org/skip-udn-dynamic-allocation=true` when the network is the primary network of a namespace that has a
+Service of type LoadBalancer.
 
 Additionally, events will be posted to the corresponding UDN/CUDN when nodes have become active or inactive for
 a node. This was chosen instead of doing per node status events, as that can lead to scale issues. Using events provides
@@ -207,6 +222,8 @@ network.
 OVN switches/routers are not created there is no pod/egress IP active on the node, etc.
 * Unit Tests will be added to ensure dynamic allocation works correctly.
 * E2E Tests will be added to create a CUDN/UDN with the feature enabled and ensure pod traffic works correctly between nodes.
+* An E2E test will check that a LoadBalancer Service on a primary UDN is reachable through labelled nodes, and that the
+network becomes inactive on them after the label is removed.
 * Benchmark/Scale testing will be done to show the resource savings of 1000s of nodes with 1000s of UDNs.
 
 ### Documentation Details
@@ -223,6 +240,7 @@ Limitations:
  * No OVN central support.
  * NodePort/ExternalIP services with external traffic policy mode "cluster", will not work when sending traffic to inactive nodes.
  * MetalLB must be configured on nodes where the UDN is rendered. This can be achieved by scheduling a daemonset for the designated nodes on the UDN.
+   For LoadBalancer Services, the MetalLB speaker nodes can instead be labelled as described in condition 3.
 
 ## OVN Kubernetes Version Skew
 
