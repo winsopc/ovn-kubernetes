@@ -1188,6 +1188,15 @@ func (bnc *BaseNetworkController) setupGressPolicy(np *networkPolicy, gp *gressP
 // if addNetworkPolicy fails, create or delete operation can be retried
 func (bnc *BaseNetworkController) addNetworkPolicy(policy *knet.NetworkPolicy) error {
 	klog.Infof("Adding network policy %s for network %s", getPolicyKey(policy), bnc.GetNetworkName())
+	npKey := getPolicyKey(policy)
+	bnc.policyLifecycle.RLock()
+	defer bnc.policyLifecycle.RUnlock()
+	select {
+	case <-bnc.cancelableCtx.Done():
+		klog.Infof("Network controller for %s is stopped, skip adding network policy %s", bnc.GetNetworkName(), npKey)
+		return nil
+	default:
+	}
 	if !bnc.IsUserDefinedNetwork() && config.Metrics.EnableScaleMetrics {
 		start := time.Now()
 		defer func() {
@@ -1205,7 +1214,6 @@ func (bnc *BaseNetworkController) addNetworkPolicy(policy *knet.NetworkPolicy) e
 	// 6. unlock namespace
 
 	// 1. save required namespace information to use for netpol create,
-	npKey := getPolicyKey(policy)
 	nsInfo, nsUnlock := bnc.getNamespaceLocked(policy.Namespace, true)
 	if nsInfo == nil {
 		return fmt.Errorf("unable to get namespace for network policy %s: namespace doesn't exist", npKey)
@@ -1300,6 +1308,14 @@ func (bnc *BaseNetworkController) buildNetworkPolicyACLs(np *networkPolicy, aclL
 func (bnc *BaseNetworkController) deleteNetworkPolicy(policy *knet.NetworkPolicy) error {
 	npKey := getPolicyKey(policy)
 	klog.Infof("Deleting network policy %s", npKey)
+	bnc.policyLifecycle.RLock()
+	defer bnc.policyLifecycle.RUnlock()
+	select {
+	case <-bnc.cancelableCtx.Done():
+		klog.Infof("Network controller for %s is stopped, skip deleting network policy %s", bnc.GetNetworkName(), npKey)
+		return nil
+	default:
+	}
 	if config.Metrics.EnableScaleMetrics {
 		start := time.Now()
 		defer func() {
@@ -1403,6 +1419,28 @@ func (bnc *BaseNetworkController) shutdownHandlers(np *networkPolicy) {
 		np.localPodHandler = nil
 		np.localPodSelector = nil
 		np.localPodRetry = nil
+	}
+}
+
+// stopNetworkPolicies stops the handlers of every network policy when the network controller is stopped.
+// A local pod handler left behind keeps changing the default deny port groups, which a new controller
+// for the same network finds by name. Logical entities are left for Cleanup to delete.
+// Call it after cancelableCtx is canceled and the network policy handlers are removed, and before wg.Wait().
+func (bnc *BaseNetworkController) stopNetworkPolicies() {
+	// wait for network policy add and delete in progress; the later ones see cancelableCtx canceled and return
+	bnc.policyLifecycle.Lock()
+	defer bnc.policyLifecycle.Unlock()
+
+	for _, npKey := range bnc.networkPolicies.GetKeys() {
+		np, found := bnc.networkPolicies.Load(npKey)
+		if !found {
+			continue
+		}
+		// np.Lock waits for local pod events in progress, and deleted makes the later ones no-ops
+		np.Lock()
+		np.deleted = true
+		bnc.shutdownHandlers(np)
+		np.Unlock()
 	}
 }
 
