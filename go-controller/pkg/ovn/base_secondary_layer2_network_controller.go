@@ -37,7 +37,6 @@ func (oc *BaseLayer2UserDefinedNetworkController) stop() {
 	close(oc.stopChan)
 	oc.stopChan = nil
 	oc.cancelableCtx.Cancel()
-	oc.wg.Wait()
 
 	if oc.netPolicyHandler != nil {
 		oc.watchFactory.RemovePolicyHandler(oc.netPolicyHandler)
@@ -51,6 +50,10 @@ func (oc *BaseLayer2UserDefinedNetworkController) stop() {
 	if oc.namespaceHandler != nil {
 		oc.watchFactory.RemoveNamespaceHandler(oc.namespaceHandler)
 	}
+	// network policy adds in progress start goroutines on wg, so stop the policies before waiting
+	oc.stopNetworkPolicies()
+	oc.wg.Wait()
+
 	if oc.routeImportManager != nil && config.Gateway.Mode == config.GatewayModeShared {
 		oc.routeImportManager.ForgetNetwork(oc.GetNetworkName())
 	}
